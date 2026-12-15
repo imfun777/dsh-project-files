@@ -10,7 +10,9 @@
  *   accounted session logs, session cache files, and empty project log
  *   directories. The user's project folder is removed only when
  *   `deleteDirectory` is true and the exact path was confirmed; that is the
- *   last step.
+ *   last step. Its traversal deletes only entries currently inside that
+ *   folder and never follows symbolic links or junctions, so files moved out
+ *   beforehand are untouched.
  * - `delete-session` removes one session from its workspace accounts, drops
  *   its archive/pin references, and deletes that session's log directory and
  *   projection-cache record. It never deletes the project folder or other
@@ -36,6 +38,9 @@ export const inject = ['connection', 'workspaceRegistry', 'sessionPersistence', 
 
 const CHANNEL = '/dsh-project-files'
 const SAFE_SESSION_ID = /^[A-Za-z0-9_-]+$/
+const FS_RETRY_LIMIT = 5
+const FS_RETRY_DELAY_MS = 100
+const RETRYABLE_FS_ERRORS = new Set(['EBUSY', 'ENOTEMPTY', 'EPERM', 'EMFILE', 'ENFILE', 'EAGAIN'])
 
 class ProjectFilesError extends Error {
   /**
@@ -450,12 +455,7 @@ async function deleteProject(ctx, payload, signal) {
       if (directoryTarget.missing) {
         removedDirectory = true
       } else {
-        await fs.rm(directoryTarget.path, {
-          recursive: true,
-          force: true,
-          maxRetries: 5,
-          retryDelay: 150,
-        })
+        await removeTreeNoFollow(directoryTarget.path)
         removedDirectory = true
       }
     } catch (error) {
@@ -658,7 +658,7 @@ async function removeSessionFiles(sessionId, snapshot) {
       })
     } else {
       try {
-        await fs.rm(sessionDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 })
+        await removeTreeNoFollow(sessionDirectory)
         removedSessionDirectories.push(sessionDirectory)
         parentDirectories.add(path.dirname(sessionDirectory))
       } catch (error) {
@@ -683,6 +683,111 @@ async function removeSessionFiles(sessionId, snapshot) {
     parentDirectories,
     errors,
     warnings,
+  }
+}
+
+/**
+ * Recursively remove one directory tree without ever following a symbolic
+ * link or junction. The root itself must be a real directory. Only entries
+ * currently inside the root are visited: linked targets and files that were
+ * already moved outside the tree are never touched.
+ * @param {string} rootPath
+ * @returns {Promise<boolean>} false when the root does not exist.
+ */
+async function removeTreeNoFollow(rootPath) {
+  let rootInfo
+  try {
+    rootInfo = await fs.lstat(rootPath)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return false
+    throw error
+  }
+
+  if (rootInfo.isSymbolicLink()) {
+    throw new ProjectFilesError(
+      'project-files/unsafe-directory',
+      'The folder to remove is a symbolic link; refusing to follow it.',
+      { reason: 'symlink', path: rootPath },
+    )
+  }
+  if (!rootInfo.isDirectory()) {
+    throw new ProjectFilesError(
+      'project-files/unsafe-directory',
+      'The path to remove is not a directory.',
+      { reason: 'not-directory', path: rootPath },
+    )
+  }
+
+  const rootRealPath = await fs.realpath(rootPath)
+  await removeDirectoryContentsNoFollow(rootRealPath, rootRealPath)
+  await withFsRetries(() => fs.rmdir(rootRealPath), { ignoreMissing: true })
+  return true
+}
+
+/**
+ * Depth-first removal rooted at `rootRealPath`. A link entry is always removed
+ * as a link; a directory is entered only after its real path is confirmed to
+ * stay below the root.
+ * @param {string} directoryPath
+ * @param {string} rootRealPath
+ */
+async function removeDirectoryContentsNoFollow(directoryPath, rootRealPath) {
+  let entries
+  try {
+    entries = await fs.readdir(directoryPath)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return
+    throw error
+  }
+
+  for (const name of entries) {
+    const entryPath = path.join(directoryPath, name)
+    let entryInfo
+    try {
+      entryInfo = await fs.lstat(entryPath)
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue
+      throw error
+    }
+
+    if (entryInfo.isSymbolicLink()) {
+      await fs.rm(entryPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+      continue
+    }
+
+    if (entryInfo.isDirectory()) {
+      const entryRealPath = await fs.realpath(entryPath)
+      if (!containsPath(rootRealPath, entryRealPath)) {
+        throw new ProjectFilesError(
+          'project-files/unsafe-directory',
+          'A nested directory resolves outside the folder being removed; refusing to follow it.',
+          { reason: 'nested-link', path: entryPath, target: entryRealPath },
+        )
+      }
+      await removeDirectoryContentsNoFollow(entryPath, rootRealPath)
+      await withFsRetries(() => fs.rmdir(entryPath), { ignoreMissing: true })
+      continue
+    }
+
+    await withFsRetries(() => fs.unlink(entryPath), { ignoreMissing: true })
+  }
+}
+
+/**
+ * Retry transient filesystem contention errors. A missing entry is treated as
+ * already removed when requested.
+ * @param {() => Promise<void>} operation
+ * @param {{ ignoreMissing?: boolean }} [options]
+ */
+async function withFsRetries(operation, { ignoreMissing = false } = {}) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation()
+    } catch (error) {
+      if (ignoreMissing && error?.code === 'ENOENT') return undefined
+      if (attempt >= FS_RETRY_LIMIT || !RETRYABLE_FS_ERRORS.has(error?.code)) throw error
+      await new Promise(resolve => setTimeout(resolve, FS_RETRY_DELAY_MS * (attempt + 1)))
+    }
   }
 }
 

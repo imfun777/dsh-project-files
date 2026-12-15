@@ -199,6 +199,54 @@ test('delete removes the project folder only after a matching confirmation', asy
   assert.equal(fixture.workspaces.length, 0)
 })
 
+test('delete keeps files that were moved out of the project folder', async (t) => {
+  const fixture = await createFixture(t)
+  const movedPath = path.join(fixture.root, 'moved-out.txt')
+  await fs.rename(path.join(fixture.projectPath, 'keep-me.txt'), movedPath)
+
+  const result = await fixture.call('delete', {
+    workspaceId: fixture.workspace.id,
+    deleteDirectory: true,
+    confirmPath: fixture.projectPath,
+  })
+
+  assert.equal(result.ok, true)
+  assert.equal(result.value.removedDirectory, true)
+  await assert.rejects(fs.access(fixture.projectPath))
+  assert.equal(await fs.readFile(movedPath, 'utf8'), 'user data')
+})
+
+test('delete removes a nested folder link without touching the linked target', async (t) => {
+  const fixture = await createFixture(t)
+  const targetDirectory = path.join(fixture.root, 'outside-project-target')
+  const targetFile = path.join(targetDirectory, 'keep-outside.txt')
+  await fs.mkdir(targetDirectory, { recursive: true })
+  await fs.writeFile(targetFile, 'outside data')
+
+  const nestedDirectory = path.join(fixture.projectPath, 'nested')
+  await fs.mkdir(nestedDirectory, { recursive: true })
+  const linkPath = path.join(nestedDirectory, 'outside-link')
+  try {
+    await fs.symlink(targetDirectory, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
+  } catch (error) {
+    if (error?.code === 'EPERM' || error?.code === 'EACCES') {
+      t.skip('Creating links is not permitted in this environment.')
+      return
+    }
+    throw error
+  }
+
+  const result = await fixture.call('delete', {
+    workspaceId: fixture.workspace.id,
+    deleteDirectory: true,
+    confirmPath: fixture.projectPath,
+  })
+
+  assert.equal(result.ok, true)
+  await assert.rejects(fs.access(fixture.projectPath))
+  assert.equal(await fs.readFile(targetFile, 'utf8'), 'outside data')
+})
+
 test('a mismatched confirmation path stops the delete before any project data changes', async (t) => {
   const fixture = await createFixture(t)
   const result = await fixture.call('delete', {
@@ -356,6 +404,33 @@ test('delete-session removes one session, its log, cache, and workspace membersh
   assert.equal((await fs.stat(path.join(fixture.projectPath, 'keep-me.txt'))).isFile(), true)
 })
 
+test('delete-session removes a session-folder link without touching its target', async (t) => {
+  const fixture = await createFixture(t)
+  const targetDirectory = path.join(fixture.root, 'outside-session-target')
+  const targetFile = path.join(targetDirectory, 'keep-outside.txt')
+  await fs.mkdir(targetDirectory, { recursive: true })
+  await fs.writeFile(targetFile, 'outside session data')
+
+  const nestedDirectory = path.join(fixture.sessionDirectory, 'nested')
+  await fs.mkdir(nestedDirectory, { recursive: true })
+  const linkPath = path.join(nestedDirectory, 'outside-link')
+  try {
+    await fs.symlink(targetDirectory, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
+  } catch (error) {
+    if (error?.code === 'EPERM' || error?.code === 'EACCES') {
+      t.skip('Creating links is not permitted in this environment.')
+      return
+    }
+    throw error
+  }
+
+  const result = await fixture.call('delete-session', { sessionId: 'session-test-1' })
+
+  assert.equal(result.ok, true)
+  await assert.rejects(fs.access(fixture.sessionDirectory))
+  assert.equal(await fs.readFile(targetFile, 'utf8'), 'outside session data')
+})
+
 test('delete-session refuses a live session', async (t) => {
   const fixture = await createFixture(t)
   fixture.liveSessions.add('session-test-1')
@@ -496,19 +571,19 @@ test('sessions are ordered by last-modified time, newest first', async (t) => {
 
 test('a failed folder removal keeps the project registration and can be retried', async (t) => {
   const fixture = await createFixture(t)
-  const originalRm = fs.rm
+  const originalRmdir = fs.rmdir
   const comparable = value => process.platform === 'win32'
     ? path.resolve(value).toLowerCase()
     : path.resolve(value)
   let firstResult
 
-  fs.rm = async (target, options) => {
+  fs.rmdir = async (target, options) => {
     if (typeof target === 'string' && comparable(target) === comparable(fixture.projectPath)) {
       const error = new Error('simulated busy folder')
       error.code = 'EBUSY'
       throw error
     }
-    return originalRm.call(fs, target, options)
+    return originalRmdir.call(fs, target, options)
   }
   try {
     firstResult = await fixture.call('delete', {
@@ -517,7 +592,7 @@ test('a failed folder removal keeps the project registration and can be retried'
       confirmPath: fixture.projectPath,
     })
   } finally {
-    fs.rm = originalRm
+    fs.rmdir = originalRmdir
   }
 
   assert.equal(firstResult.ok, false)

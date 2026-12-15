@@ -1,6 +1,6 @@
 {
   "name": "dsh-project-files",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Show every saved project and session path with DSH session titles and last-modified times, and clean up project or session data safely.",
   "author": "imfun777",
   "homepage": "https://github.com/imfun777/dsh-project-files#readme",
