@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Project files",
+    "description": "Opens Project files in the sidebar with Projects and Sessions views. Projects and sessions use their existing DSH session titles as names; sessions show their last-modified time and are ordered newest first. Session folders, logs, cache paths, registry entries, and project folders are shown. Deleting a project removes its DSH registration, accounted session logs, and caches, and deletes the project folder only after you tick the box and type its full path. Deleting a session recursively removes its session folder and all its contents, then its cache record, project membership, and archive/pin references, without touching the project folder or other sessions. Projects and sessions with running work are refused. Shared attachments, worktrees, reminders, files owned by other tools, and child/branch sessions are not removed automatically."
+  }
+}
